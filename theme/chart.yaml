@@ -1,0 +1,36 @@
+# Chart theme used by the chart agent. Edit colours here; no code change needed.
+# Path is configurable with the CHART_THEME_PATH environment variable.
+
+template: plotly_white          # base Plotly template the overrides below are applied on
+
+# Categorical series colours, in order (bars, lines, pie slices, ...)
+colorway:
+  - "#2563EB"
+  - "#F59E0B"
+  - "#10B981"
+  - "#EF4444"
+  - "#8B5CF6"
+  - "#06B6D4"
+  - "#EC4899"
+  - "#84CC16"
+
+# Continuous scale (heatmaps), low -> high
+sequential:
+  - "#EFF6FF"
+  - "#93C5FD"
+  - "#2563EB"
+  - "#1E3A8A"
+
+font:
+  family: "Inter, Arial, sans-serif"
+  size: 13
+  color: "#1F2937"
+
+title_font_size: 18
+paper_bgcolor: "#FFFFFF"
+plot_bgcolor: "#FFFFFF"
+grid_color: "#E5E7EB"
+axis_line_color: "#9CA3AF"
+
+height: 450
+margin: {l: 60, r: 30, t: 70, b: 60}

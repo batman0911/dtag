@@ -1,0 +1,1 @@
+Stop calling tools. Return your final analysis now as the structured report (summary, findings with evidence, caveats), using only figures already obtained above, in the same language as the user's question.

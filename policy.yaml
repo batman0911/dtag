@@ -1,0 +1,66 @@
+# Access policy + semantic layer. Trusted configuration (never produced by the LLM).
+#
+# scope_filters: SQL predicates applied to a table for non-admin roles. The compiler
+# wraps the table as (SELECT * FROM t WHERE <filter>) so every reference is scoped.
+# :uid is replaced by a bound parameter holding the authenticated principal's user_id.
+
+limits:
+  max_rows: 500
+  max_joins: 3
+  max_in_values: 50
+
+time_grains: [day, week, month, quarter, year]
+
+metrics:
+  revenue:
+    description: "Net sales amount = sum(quantity * unit_price * (1 - discount)) over order items. Filter orders.status if cancelled/returned should be excluded."
+    sql: "SUM(order_items.quantity * order_items.unit_price * (1 - order_items.discount))"
+    tables: [order_items]
+  units_sold:
+    description: "Total quantity of items sold."
+    sql: "SUM(order_items.quantity)"
+    tables: [order_items]
+  order_count:
+    description: "Number of distinct orders."
+    sql: "COUNT(DISTINCT orders.order_id)"
+    tables: [orders]
+  customer_count:
+    description: "Number of distinct customers."
+    sql: "COUNT(DISTINCT customers.customer_id)"
+    tables: [customers]
+  profit:
+    description: "Gross profit = sum(quantity * (item unit_price * (1 - discount) - product unit_cost))."
+    sql: "SUM(order_items.quantity * (order_items.unit_price * (1 - order_items.discount) - products.unit_cost))"
+    tables: [order_items, products]
+  avg_order_item_value:
+    description: "Average line value = avg(quantity * unit_price * (1 - discount))."
+    sql: "AVG(order_items.quantity * order_items.unit_price * (1 - order_items.discount))"
+    tables: [order_items]
+
+roles:
+  admin:
+    tables:
+      users: ["*"]
+      customers: ["*"]
+      products: ["*"]
+      orders: ["*"]
+      order_items: ["*"]
+    deny_columns: []
+    scope_filters: {}
+
+  rep:
+    tables:
+      customers: ["*"]
+      products: ["*"]
+      orders: ["*"]
+      order_items: ["*"]
+    # users is not listed => not queryable. These columns are hidden even though the table is allowed.
+    deny_columns:
+      - customers.email
+      - customers.sales_rep_id
+    scope_filters:
+      customers: "customers.sales_rep_id = :uid"
+      orders: "orders.customer_id IN (SELECT c.customer_id FROM customers c WHERE c.sales_rep_id = :uid)"
+      order_items: >-
+        order_items.order_id IN (SELECT o.order_id FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id WHERE c.sales_rep_id = :uid)
