@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from base.theme import ChartTheme
 from util.profile import column_kind, frame_from_rows
-from util.transform import Transform, apply_transforms
+from util.transform import Transform, TransformError, apply_transforms
 
 ChartType = Literal["bar", "line", "area", "scatter", "pie", "histogram", "box", "heatmap"]
 Aggregate = Literal["none", "sum", "mean", "count"]
@@ -168,6 +168,27 @@ def check_size(spec: ChartSpec, data: pd.DataFrame, limits: ChartLimits) -> list
         return [f"pie would have {data[spec.x].nunique()} slices (max {limits.max_pie_slices}); "
                 "set sort='desc' + top_n, or use a bar chart"]
     return []
+
+
+@dataclass(frozen=True)
+class CheckedChart:
+    """A spec after transforms and repairs, with the problems left for the LLM to fix (empty = drawable)."""
+    spec: ChartSpec
+    errors: list[str]
+    repairs: list[str]  # caveats for the user about what was repaired
+
+
+def check_chart(spec: ChartSpec, df: pd.DataFrame, limits: ChartLimits) -> CheckedChart:
+    """The whole check of an LLM-written spec against the data: transforms, repairs, validation, size."""
+    try:
+        shaped, applied = apply_transforms(df, spec.transforms, limits.max_transforms)
+    except TransformError as e:
+        return CheckedChart(spec, [str(e)], [])
+    spec, repairs = repair_spec(spec.model_copy(update={"transforms": applied}), shaped)
+    errors = validate_spec(spec, shaped, limits)
+    if not errors:
+        errors = check_size(spec, prepare_frame(spec, shaped), limits)
+    return CheckedChart(spec, errors, repairs)
 
 
 def _draw(spec: ChartSpec, data: pd.DataFrame, theme: ChartTheme) -> go.Figure:

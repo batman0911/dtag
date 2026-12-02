@@ -249,3 +249,33 @@ def test_resolve_tool_choice():
     assert resolve_tool_choice("auto", [HumanMessage("q")]) == "auto"
     assert resolve_tool_choice("any", [HumanMessage("q")]) == "any"
     assert resolve_tool_choice("any", done) == "auto"  # forced once, then the model may stop
+
+
+# ---------------------------------------------------------------------------
+# Charts drawn with the shared chart tool
+# ---------------------------------------------------------------------------
+
+async def test_analysis_draws_charts_with_the_tool_and_findings_cite_them():
+    trend = {"chart_type": "line", "title": "Revenue by month", "x": "month", "y": ["revenue"], "color": "region"}
+    report = {"summary": "South grows.", "caveats": [],
+              "findings": [{"statement": "South grows", "evidence": "50 -> 175", "chart": 1},
+                           {"statement": "North is flat", "evidence": "100", "chart": 7}]}  # 7 was never drawn
+    agent, chat = make_agent([tool_call("draw_chart", {**trend, "y": ["region"]}, "c1"),  # rejected, then fixed
+                              tool_call("draw_chart", trend, "c2"),
+                              AIMessage("South grows; see chart 1."),
+                              tool_call("AnalysisReport", report, "r1")])
+
+    out = await agent.run(AnalyseAgentIn(question="Trend by region?", columns=COLUMNS, rows=sales_rows()))
+
+    assert out.status == "ok" and [c.title for c in out.charts] == ["Revenue by month"]
+    assert [f.chart for f in out.findings] == [1, None]
+    replies = [m.content for m in chat.seen[2] if isinstance(m, ToolMessage)]
+    assert "must be numeric" in replies[0] and '"chart":1' in replies[1]
+
+
+async def test_no_chart_tool_when_charts_are_disabled():
+    agent, chat = make_agent([AIMessage("done"), tool_call("AnalysisReport", {"summary": "s"}, "r1")],
+                             analyse_max_charts=0)
+    out = await agent.run(AnalyseAgentIn(question="q", columns=COLUMNS, rows=sales_rows()))
+    assert out.status == "ok" and out.charts == []
+    assert "draw_chart" not in chat.seen[0][0].content

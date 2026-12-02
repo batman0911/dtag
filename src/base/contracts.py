@@ -14,8 +14,15 @@ the subagent's input model ONLY the fields that model declares, by name, from th
     question    the coordinator-written, self-contained request for that agent
     principal   the authenticated caller
     columns, rows, truncated   the item bound to the agent's `dataset` context input (if declared)
+    analysis    the latest analysis of THIS plan's earlier stages, made from that same dataset (`analysis` input),
+                with the charts it drew
 
 A subagent asks for a value by declaring a field with that name; it cannot receive anything else.
+
+Datasets are conversation items (kept across turns, referable by id). An analysis is a *result*: it exists only
+within the plan that produced it, is never referenced by id, and reaches a later step only when that step declares
+an `analysis` input. This is how a composing agent (e.g. a dashboard) builds on the work of another agent without
+calling it: the coordinator runs it first and copies its typed result in.
 
 To add a conversation-wide fact: declare a typed field on `ConversationContext`, summarise it in
 `describe()` if the planner should know it, add it to `TaskContext` if subagents may request it, and write
@@ -24,23 +31,29 @@ it in exactly one place in the coordinator.
 Output conventions the coordinator recognises by field name:
 
     columns + rows   publishes a dataset for later stages (`dataset_from`)
+    summary + findings   an analysis, passed to later `analysis` inputs (`analysis_from`)
     reply            a final, user-facing reply sent as the answer as-is (`reply_from`)
-    spec             a chart spec, drawn from the dataset the run was given only where it is shown
-                     (`chart_spec_from`); the figure and its copy of the data never enter the state
+    charts           chart specs (made with `tool.chart`), drawn from the dataset the run was given only where
+                     they are shown (`chart_specs_from`); figures and their copy of the data never enter the state
+    charts + kpis    a dashboard: KPI cards and its charts, shown as one page (`dashboard_from`)
 """
 
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from security.principal import Principal
+from util.chart import ChartSpec
 
 DATASET_FIELDS = ("columns", "rows", "truncated")
 REPLY_FIELD = "reply"
-CHART_FIELD = "spec"
+CHARTS_FIELD = "charts"
+DASHBOARD_FIELDS = (CHARTS_FIELD, "kpis")
+ANALYSIS_FIELDS = ("summary", "findings")
 
-ContextKind = Literal["dataset"]  # kinds of items a conversation keeps; one collection per kind
+ContextKind = Literal["dataset", "analysis"]
+STORED_KINDS: tuple[ContextKind, ...] = ("dataset",)  # kept in the conversation; the others are results of a plan
 
 
 @dataclass(frozen=True)
@@ -48,12 +61,27 @@ class ContextInput:
     """A conversation-context item an agent consumes, declared in the agent's own spec.
 
     `name` is the key the planner uses in `Step.refs`; `description` tells the planner what the item is for.
-    A `dataset` input is copied into the agent's `columns` / `rows` / `truncated` fields.
+    A `dataset` input is copied into the agent's `columns` / `rows` / `truncated` fields; an `analysis` input
+    into its `analysis` field.
     """
     name: str
     kind: ContextKind
     description: str
     required: bool = True
+
+
+class Finding(BaseModel):
+    statement: str = Field(description="One insight, in plain language.")
+    evidence: str = Field(description="The exact figures backing it and where they came from.")
+    chart: int | None = Field(None, description="Number of the chart that shows it, if one was drawn.")
+
+
+class AnalysisItem(BaseModel):
+    """An analysis made by an earlier step of the plan, as a later step receives it."""
+    summary: str
+    findings: list[Finding] = []
+    caveats: list[str] = []
+    charts: list[ChartSpec] = []  # validated on the same dataset; a finding's `chart` is a number in this list
 
 
 class Dataset(BaseModel):
@@ -90,8 +118,8 @@ class ConversationContext(BaseModel):
         return ConversationContext(datasets=dict(kept), dataset_seq=seq)
 
     def items(self, kind: ContextKind) -> dict[str, Dataset]:
-        """All items of `kind`, by id, oldest first."""
-        return {"dataset": self.datasets}[kind]
+        """All items of `kind`, by id, oldest first (none for result kinds, which are not kept)."""
+        return self.datasets if kind == "dataset" else {}
 
     def resolve(self, kind: ContextKind, item_id: str | None) -> Dataset | None:
         """The item `item_id` of `kind`, or the latest item of that kind when no id is given."""
@@ -109,11 +137,14 @@ class TaskContext(BaseModel):
     question: str
     principal: Principal
     dataset: Dataset | None = None  # selected by the coordinator for this step
+    analysis: AnalysisItem | None = None  # result of an earlier stage of this plan, on the same dataset
 
     def values(self) -> dict[str, Any]:
         out: dict[str, Any] = {"question": self.question, "principal": self.principal}
         if self.dataset is not None:
             out.update(columns=self.dataset.columns, rows=self.dataset.rows, truncated=self.dataset.truncated)
+        if self.analysis is not None:
+            out["analysis"] = self.analysis
         return out
 
     def input_for(self, input_model: type[BaseModel]) -> BaseModel:
@@ -132,16 +163,36 @@ def dataset_from(output: dict[str, Any]) -> Dataset | None:
         return None
 
 
+def analysis_from(output: dict[str, Any]) -> AnalysisItem | None:
+    """A successful output with `summary` + `findings` is an analysis a later `analysis` input can take."""
+    if output.get("status") != "ok" or not all(k in output for k in ANALYSIS_FIELDS):
+        return None
+    try:
+        return AnalysisItem.model_validate({k: output[k] for k in (*ANALYSIS_FIELDS, "caveats", CHARTS_FIELD)
+                                            if k in output})
+    except ValidationError:
+        return None
+
+
 def reply_from(output: dict[str, Any]) -> str | None:
     """A successful output with a non-empty `reply` is the final answer to the user."""
     reply = output.get(REPLY_FIELD)
     return reply if output.get("status") == "ok" and isinstance(reply, str) and reply.strip() else None
 
 
-def chart_spec_from(output: dict[str, Any]) -> dict[str, Any] | None:
-    """A successful output with a chart `spec` is drawn where results are shown, from the run's dataset."""
-    spec = output.get(CHART_FIELD)
-    return spec if output.get("status") == "ok" and isinstance(spec, dict) else None
+def chart_specs_from(output: dict[str, Any]) -> list[dict[str, Any]]:
+    """The chart specs of a successful output, drawn where results are shown, from the run's dataset."""
+    charts = output.get(CHARTS_FIELD)
+    if output.get("status") != "ok" or not isinstance(charts, list):
+        return []
+    return [c for c in charts if isinstance(c, dict)]
+
+
+def dashboard_from(output: dict[str, Any]) -> dict[str, Any] | None:
+    """A successful output with `charts` + `kpis` is a dashboard, drawn where results are shown, from the run's dataset."""
+    if output.get("status") != "ok" or not all(isinstance(output.get(k), list) for k in DASHBOARD_FIELDS):
+        return None
+    return output
 
 
 def missing_fields(error: ValidationError) -> list[str]:

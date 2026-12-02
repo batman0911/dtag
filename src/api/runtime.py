@@ -9,6 +9,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from agent.analyse import AnalyseAgent
 from agent.chart import ChartAgent
+from agent.dashboard import DashboardAgent
 from agent.graph import Coordinator
 from agent.planner import Planner
 from agent.query import QueryAgent
@@ -58,6 +59,7 @@ async def build_runtime(settings: Settings) -> Runtime:
     registry.register(QueryAgent(build_chat_model(settings, settings.model_query), prompts, db, meta, policy, settings))
     registry.register(AnalyseAgent(build_chat_model(settings, settings.model_analyse), prompts, settings))
     registry.register(ChartAgent(build_chat_model(settings, settings.model_chart), prompts, settings))
+    registry.register(DashboardAgent(build_chat_model(settings, settings.model_dashboard), prompts, settings))
     # Registered last: it describes the agents above to the user, from their own routing descriptions.
     capabilities = [s.description for s in registry.specs()]
     registry.register(SmalltalkAgent(build_chat_model(settings, settings.model_smalltalk), prompts, policy, meta,

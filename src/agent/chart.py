@@ -1,10 +1,12 @@
-"""Chart subagent: decides how to chart rows already fetched by the coordinator.
+"""Chart subagent: one chart of rows already fetched by the coordinator, for "just draw it" requests.
 
-The LLM only returns a structured `ChartSpec` (chart type, columns, transforms, aggregation, titles), from a
-column profile plus a few example rows, never the whole table. Code validates the spec against the data, including
-preparing it to check size limits, and feeds problems back to the LLM. The output is the validated spec only: no
-figure and no copy of the data. Whoever shows the chart renders it with `util.chart.render_figure` from the spec
-and the same dataset.
+A thin agent over the shared chart tool (`tool.chart`): its LLM returns a structured `ChartSpec` (chart type,
+columns, transforms, aggregation, titles) from a column profile plus a few example rows, never the whole table, and
+`ChartBoard.submit` checks it exactly as the tool does for the analyse and dashboard agents; problems go back to the
+LLM. Structured output (rather than a tool loop) keeps it reliable on small models that call tools poorly.
+
+The output is the validated spec only (in `charts`): no figure and no copy of the data. Whoever shows the chart
+renders it with `util.chart.render_figure` from the spec and the same dataset.
 """
 
 import json
@@ -23,9 +25,9 @@ from base.contracts import ContextInput
 from base.prompt import PromptRegistry
 from base.trace import Clipped
 from config import Settings
-from util.chart import ChartLimits, ChartSpec, check_size, prepare_frame, repair_spec, validate_spec
+from tool.chart import ChartBoard
+from util.chart import ChartLimits, ChartSpec
 from util.profile import ProfileLimits, frame_from_rows, profile_column, records
-from util.transform import TransformError, apply_transforms
 
 log = logging.getLogger(__name__)
 
@@ -65,12 +67,12 @@ class ChartAgentOut(BaseModel):
     """Result of one chart run. Self-contained: the coordinator acts on `status` without parsing text."""
 
     status: Literal["ok", "refused", "error"] = Field(description=(
-        "'ok': `spec` is set. 'refused': the data cannot be charted meaningfully; explain "
+        "'ok': `charts` holds the chart. 'refused': the data cannot be charted meaningfully; explain "
         "`message` to the user. 'error': no valid spec after the allowed attempts, or no rows."))
     message: str | None = Field(None, description="Reason when status is 'refused' or 'error'.")
-    spec: ChartSpec | None = Field(None, description=(
-        "The chart, validated against the input rows: chart type, columns, transforms, aggregation, sort, titles. "
-        "Render it with `util.chart.render_figure(spec, columns, rows, theme, ...)` on those same rows."))
+    charts: list[ChartSpec] = Field(default_factory=list, description=(
+        "The chart (one), validated against the input rows: chart type, columns, transforms, aggregation, sort, "
+        "titles. Render it with `util.chart.render_figure(spec, columns, rows, theme, ...)` on those same rows."))
     caveats: list[str] = Field(default_factory=list, description="Limitations the user should know about.")
 
 
@@ -103,6 +105,7 @@ class ChartAgent(SubAgent[ChartAgentIn, ChartAgentOut]):
             return ChartAgentOut(status="error", message="no rows to chart")
 
         df = frame_from_rows(task.columns, task.rows)
+        board = ChartBoard(df, self.limits, max_charts=1, max_calls=self.max_attempts)
         messages: list[AnyMessage] = [SystemMessage(self.system_prompt),
                                       HumanMessage(self._task_message(task, df))]
         errors: list[str] = []
@@ -124,26 +127,14 @@ class ChartAgent(SubAgent[ChartAgentIn, ChartAgentOut]):
                 return ChartAgentOut(status="refused", message=plan.unchartable)
 
             spec = ChartSpec(**plan.model_dump(exclude={"unchartable"}))
-            try:
-                shaped, applied = apply_transforms(df, spec.transforms, self.limits.max_transforms)
-            except TransformError as e:
-                errors = [str(e)]
-                messages.append(HumanMessage(self._retry_message(spec, errors)))
-                continue
-            spec, repairs = repair_spec(spec.model_copy(update={"transforms": applied}), shaped)
-            if repairs:
-                log.debug("attempt %d | repaired spec | %s", attempt, repairs)
-            errors = validate_spec(spec, shaped, self.limits)
-            if not errors:
-                data = prepare_frame(spec, shaped)
-                errors = check_size(spec, data, self.limits)
+            errors = board.submit(spec).errors
             if errors:
                 messages.append(HumanMessage(self._retry_message(spec, errors)))
                 continue
 
-            caveats = [*repairs, *(["The data was truncated by the row limit; the chart may be incomplete."]
-                                   if task.truncated else [])]
-            return ChartAgentOut(status="ok", spec=spec, caveats=caveats)
+            caveats = [*board.caveats, *(["The data was truncated by the row limit; the chart may be incomplete."]
+                                         if task.truncated else [])]
+            return ChartAgentOut(status="ok", charts=board.charts, caveats=caveats)
 
         log.warning("spec still invalid after %d attempts | %s", self.max_attempts, errors)
         return ChartAgentOut(status="error", message="could not build a valid chart: " + "; ".join(errors))

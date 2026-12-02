@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     model_analyse: str = "meta-llama/llama-3.3-70b-instruct:free"
     model_chart: str = "meta-llama/llama-3.3-70b-instruct:free"
     model_smalltalk: str = "meta-llama/llama-3.3-70b-instruct:free"
+    model_dashboard: str = "meta-llama/llama-3.3-70b-instruct:free"
     # How to get structured output: function_calling | json_schema | json_mode.
     # LM Studio rejects the forced tool_choice that function_calling sends: use json_schema there.
     llm_structured_method: str = "function_calling"
@@ -50,6 +51,7 @@ class Settings(BaseSettings):
     # LM Studio may reject a forced tool_choice ("any"), as it does for function_calling above.
     analyse_tool_choice: ToolChoice = "auto"
     analyse_tool_strict: bool = False  # provider-side schema enforcement of helper-tool arguments
+    analyse_max_charts: int = 2         # charts the analysis may draw with the chart tool (0 = no chart tool)
 
     # Query agent: helper tools (resolve_time) run in their own loop; the plan comes from a separate structured call.
     query_tool_choice: ToolChoice = "auto"  # auto | any (first turn) | none (no tools)
@@ -64,6 +66,15 @@ class Settings(BaseSettings):
     chart_max_points: int = 5000        # rows plotted after aggregation / top-N
     chart_max_pie_slices: int = 8
     chart_max_transforms: int = 6       # data transforms (date parts, running totals, ...) per chart
+
+    # Dashboard agent: composes the analysis (and its charts) of a plan into one page. Phase 1 may add a few
+    # overview charts with the chart tool; phase 2 is the structured layout (title, KPIs, chart order).
+    dashboard_max_kpis: int = 4
+    dashboard_max_attempts: int = 3     # rounds of: LLM proposes the layout -> KPIs are checked on the data
+    dashboard_max_extra_charts: int = 2  # charts it may add to the analysis' ones (0 = no chart tool)
+    dashboard_tool_choice: ToolChoice = "auto"
+    dashboard_tool_strict: bool = False
+    dashboard_recursion_limit: int = 10  # LangGraph steps (LLM + tool calls) of phase 1
 
     # Coordinator (hub): plans stages of subagents, then writes the final answer from compact results.
     coordinator_max_plan_attempts: int = 3  # planner retries when its plan is invalid

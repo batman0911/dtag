@@ -2,7 +2,9 @@
 
 Statistics are computed deterministically with pandas (`util.profile`); the LLM only interprets the
 compact profile, plus a handful of example rows. When it needs another cut of the data it calls the
-drill-down tools (`tool.dataframe`), so pandas, not the LLM, does the arithmetic over rows.
+drill-down tools (`tool.dataframe`), so pandas, not the LLM, does the arithmetic over rows. When a picture makes a
+finding clearer it draws a chart with the shared chart tool (`tool.chart`), which checks the spec against the data;
+a finding cites its chart by number, and the output carries the validated specs (`charts`), never figures.
 
 A run has two separate phases, so helper tools and structured output never constrain each other:
 1. Investigate: a tool loop over the helper tools with no response format. How the tools are bound
@@ -27,14 +29,16 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
 from base.agent_prop import AgentSpec, ModelRef, SubAgent
-from base.contracts import ContextInput
+from base.contracts import ContextInput, Finding
 from base.prompt import PromptRegistry
 from base.tool_loop import build_tool_loop, run_tool_loop
 from base.trace import Clipped
 from config import Settings
 from tool.calculator import calculator_tool
+from tool.chart import ChartBoard
 from tool.dataframe import build_dataframe_tools
 from tool.time import build_time_tool
+from util.chart import ChartLimits, ChartSpec
 from util.profile import DatasetProfile, ProfileLimits, frame_from_rows, profile_frame, records
 
 log = logging.getLogger(__name__)
@@ -43,11 +47,11 @@ DESCRIPTION = (
     "Analyses a table of data that has ALREADY been fetched and explains it: summaries, trends over time, "
     "growth and percent changes, comparisons between groups, top/bottom contributors and concentration, "
     "outliers, correlations. Statistics are computed with pandas; returns a short summary, findings with "
-    "supporting figures, caveats and the statistical profile. "
+    "supporting figures, up to a few charts that illustrate them, caveats and the statistical profile. "
     "Use it after the data-fetching agent when the user asks why/how/what stands out, wants insights, or "
     "wants a comparison or trend explained. "
-    "Do NOT use it to fetch data from the database, to draw charts, or when the user only wants the raw "
-    "table or a single number that the fetched data already shows."
+    "Do NOT use it to fetch data from the database, when the user only wants a chart drawn (no explanation), "
+    "or when the user only wants the raw table or a single number that the fetched data already shows."
 )
 
 CONTEXT_INPUTS = (
@@ -60,11 +64,6 @@ class AnalyseAgentIn(BaseModel):
     columns: list[str] = Field(description="Column names of the fetched table, in order.")
     rows: list[dict[str, Any]] = Field(description="Rows of the fetched table.")
     truncated: bool = Field(False, description="True when the fetch hit its row limit.")
-
-
-class Finding(BaseModel):
-    statement: str = Field(description="One insight, in plain language.")
-    evidence: str = Field(description="The exact figures backing it and where they came from.")
 
 
 class AnalysisReport(BaseModel):
@@ -81,6 +80,7 @@ class AnalyseAgentOut(BaseModel):
     summary: str = ""
     findings: list[Finding] = []
     caveats: list[str] = []
+    charts: list[ChartSpec] = []  # validated on the input rows; a finding's `chart` is a number in this list
     profile: DatasetProfile | None = None  # deterministic statistics, reusable by the coordinator
 
 
@@ -111,6 +111,11 @@ class AnalyseAgent(SubAgent[AnalyseAgentIn, AnalyseAgentOut]):
         self.max_data_tool_calls = settings.analyse_max_data_tool_calls
         self.tool_choice = settings.analyse_tool_choice
         self.tool_strict = settings.analyse_tool_strict
+        self.max_charts = settings.analyse_max_charts
+        self.chart_limits = ChartLimits(max_points=settings.chart_max_points,
+                                        max_pie_slices=settings.chart_max_pie_slices,
+                                        max_transforms=settings.chart_max_transforms)
+        self.max_chart_calls = settings.analyse_max_charts * settings.chart_max_attempts  # rejected calls retry
 
     async def run(self, task: AnalyseAgentIn) -> AnalyseAgentOut:
         if not task.rows:
@@ -122,13 +127,16 @@ class AnalyseAgent(SubAgent[AnalyseAgentIn, AnalyseAgentOut]):
                   Clipped(profile.model_dump(mode="json"), self.log_max_chars))
         messages: list[AnyMessage] = [
             SystemMessage(self.prompt.render(agent="analyse", name="system", today=self.clock().isoformat(),
-                                             max_tool_rows=self.tool_max_rows)),
+                                             max_tool_rows=self.tool_max_rows, max_charts=self.max_charts)),
             HumanMessage(self._task_message(task, profile, records(df.head(self.sample_rows)))),
         ]
-        # The dataframe tools are bound to this run's data, so the phase-1 agent is built per run.
+        # The dataframe and chart tools are bound to this run's data, so the phase-1 agent is built per run.
         data_tools = build_dataframe_tools(df, self.tool_max_rows, self.limits)
-        # Only the drill-down tools are capped; repeated identical calls are the failure mode of small models.
-        loop = build_tool_loop(self.chat, [*self.tools, *data_tools], self.tool_choice, self.tool_strict,
+        board = ChartBoard(df, self.chart_limits, self.max_charts, max_calls=self.max_chart_calls)
+        chart_tools = [board.tool()] if self.max_charts else []  # capped by the board itself
+        # Only the drill-down tools are capped here; repeated identical calls are the failure mode of small models.
+        loop = build_tool_loop(self.chat, [*self.tools, *data_tools, *chart_tools], self.tool_choice,
+                               self.tool_strict,
                                middleware=[ToolCallLimitMiddleware(tool_name=t.name, run_limit=self.max_data_tool_calls)
                                            for t in data_tools])
         investigated = await run_tool_loop(loop, messages, self.recursion_limit)
@@ -142,8 +150,11 @@ class AnalyseAgent(SubAgent[AnalyseAgentIn, AnalyseAgentOut]):
             return AnalyseAgentOut(status="error", message=message, profile=profile)
         if report.unanswerable:
             return AnalyseAgentOut(status="refused", message=report.unanswerable, profile=profile)
-        return AnalyseAgentOut(status="ok", summary=report.summary, findings=report.findings,
-                               caveats=report.caveats, profile=profile)
+        # A finding may only cite a chart that was accepted.
+        findings = [f if f.chart is None or 1 <= f.chart <= len(board.charts) else f.model_copy(update={"chart": None})
+                    for f in report.findings]
+        return AnalyseAgentOut(status="ok", summary=report.summary, findings=findings,
+                               caveats=[*report.caveats, *board.caveats], charts=board.charts, profile=profile)
 
     async def _report(self, transcript: list[AnyMessage]) -> AnalysisReport | None:
         """Phase 2: the structured report, forced to the `AnalysisReport` schema, from the run's transcript."""

@@ -10,6 +10,11 @@ one that is not the latest. Waiting is derived here, not asked of the model: an 
 stage that produces its kind is `awaiting` that item (the coordinator binds its id when the stage is done). A ref
 in that position (an older item, or a guessed id of the coming one) contradicts the stage order and is replaced,
 since every agent takes at most one dataset; this saves the model a retry it often needs to get it right.
+
+Result inputs (`analysis`) are not conversation items: they only exist within a plan, so a step that requires
+one needs a producing step in an earlier stage of the same plan, and they are never referenced by id. A ref the model
+writes for one anyway (small models write e.g. {"analysis": "stage 1"}) has a single possible meaning, so it is
+dropped here instead of costing a retry.
 """
 
 import logging
@@ -22,7 +27,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from base.agent_prop import AgentSpec
 from base.agent_registry import AgentRegistry
-from base.contracts import REPLY_FIELD, ContextKind, ConversationContext
+from base.contracts import ANALYSIS_FIELDS, REPLY_FIELD, STORED_KINDS, ContextKind, ConversationContext
 from base.prompt import PromptRegistry
 from base.state import Step
 from base.trace import Clipped
@@ -50,7 +55,16 @@ def provides_dataset(spec: AgentSpec) -> bool:
 
 
 def produced_kinds(spec: AgentSpec) -> set[ContextKind]:
-    return {"dataset"} if provides_dataset(spec) else set()
+    fields = spec.output_model.model_fields
+    kinds: set[ContextKind] = {"dataset"} if provides_dataset(spec) else set()
+    if all(f in fields for f in ANALYSIS_FIELDS):
+        kinds.add("analysis")
+    return kinds
+
+
+def required_results(spec: AgentSpec) -> set[ContextKind]:
+    """Result kinds (not kept in the conversation) the agent cannot run without."""
+    return {i.kind for i in spec.context_inputs if i.required and i.kind not in STORED_KINDS}
 
 
 def replies_directly(spec: AgentSpec) -> bool:
@@ -116,6 +130,7 @@ class Planner:
         self.agents = [{"name": s.name, "description": s.description,
                         "needs_dataset": needs_dataset(s), "provides_dataset": provides_dataset(s),
                         "replies_directly": replies_directly(s),
+                        "produces": sorted(produced_kinds(s) - {"dataset"}),
                         "context_inputs": [{"name": i.name, "kind": i.kind, "description": i.description,
                                             "required": i.required} for i in s.context_inputs]}
                        for s in registry.specs()]
@@ -154,13 +169,15 @@ class Planner:
         raise PlanError(f"no valid plan after {self.max_attempts} attempts: {'; '.join(problems)}")
 
     def _await_produced(self, stages: list[list[Step]]) -> list[list[Step]]:
-        """Inputs of a step placed after a stage that produces their kind wait for that item (see module doc)."""
+        """Inputs of a step placed after a stage that produces their kind wait for that item, and refs to result
+        inputs are dropped (see module doc)."""
         produced: set[ContextKind] = set()
         out: list[list[Step]] = []
         for stage in stages:
             bound: list[Step] = []
-            for step in stage:
-                waiting = [i.name for i in self.registry.get(step.agent).spec.context_inputs if i.kind in produced]
+            for step in (self._drop_result_refs(s) for s in stage):
+                waiting = [i.name for i in self.registry.get(step.agent).spec.context_inputs
+                           if i.kind in produced and i.kind in STORED_KINDS]
                 if replaced := {n: step.refs[n] for n in waiting if n in step.refs}:
                     log.info("planner | %s takes the data of an earlier stage | dropped refs %s", step.agent, replaced)
                 bound.append(step.model_copy(update={
@@ -169,6 +186,14 @@ class Planner:
             out.append(bound)
             produced |= {k for step in stage for k in produced_kinds(self.registry.get(step.agent).spec)}
         return out
+
+    def _drop_result_refs(self, step: Step) -> Step:
+        kinds = {i.name: i.kind for i in self.registry.get(step.agent).spec.context_inputs}
+        dropped = {n: v for n, v in step.refs.items() if n in kinds and kinds[n] not in STORED_KINDS}
+        if not dropped:
+            return step
+        log.info("planner | %s takes results of earlier stages, not ids | dropped refs %s", step.agent, dropped)
+        return step.model_copy(update={"refs": {n: v for n, v in step.refs.items() if n not in dropped}})
 
     def _dependency_errors(self, stages: list[list[Step]], context: ConversationContext) -> list[str]:
         errors: list[str] = []
@@ -183,6 +208,9 @@ class Planner:
             errors += [f"'{s.name}' in stage {i + 1} needs data, but no earlier stage fetches it and no table is available"
                        for s in specs if needs_dataset(s) and not data_available]
             errors += [problem for s in stage for problem in self._input_errors(s, context, producers)]
+            errors += [f"'{s.name}' in stage {i + 1} needs the {kind} result of an earlier stage of this plan; "
+                       f"add a step that produces one in an earlier stage"
+                       for s in specs for kind in sorted(required_results(s)) if not producers[kind]]
             data_available = data_available or any(provides_dataset(s) for s in specs)
             producers.update(k for s in specs for k in produced_kinds(s))
         return errors

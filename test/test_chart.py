@@ -41,7 +41,7 @@ def make_agent(script, **overrides: Any):
 
 def drawn(out, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """The figure for the agent's spec, drawn as the API does: from the spec and the same rows."""
-    return render_figure(out.spec, COLUMNS, rows, THEME, max_transforms=6)
+    return render_figure(out.charts[0], COLUMNS, rows, THEME, max_transforms=6)
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ async def test_run_returns_only_the_validated_spec():
                                        truncated=True))
 
     assert out.status == "ok"
-    assert out.spec.chart_type == "line" and out.spec.color == "region"
+    assert len(out.charts) == 1 and out.charts[0].chart_type == "line" and out.charts[0].color == "region"
     assert "figure" not in out.model_dump()  # no rendered figure, no copy of the data
     figure = drawn(out, sales_rows())
     assert {t["name"] for t in figure["data"]} == {"North", "South"}
@@ -156,7 +156,7 @@ async def test_run_draws_one_series_when_color_column_is_missing():
     plan = {"chart_type": "line", "title": "Orders", "x": "month", "y": ["orders"], "color": "year", "aggregate": "sum"}
     agent, _ = make_agent([tool_call("ChartPlan", plan)])
     out = await agent.run(ChartAgentIn(question="Chart orders by month", columns=COLUMNS, rows=sales_rows()))
-    assert out.status == "ok" and out.spec.color is None and len(drawn(out, sales_rows())["data"]) == 1
+    assert out.status == "ok" and out.charts[0].color is None and len(drawn(out, sales_rows())["data"]) == 1
     assert "could not be split by 'year'" in out.caveats[0]
 
 
@@ -189,7 +189,7 @@ async def test_run_feeds_validation_errors_back():
 
     out = await agent.run(ChartAgentIn(question="q", columns=COLUMNS, rows=sales_rows()))
 
-    assert out.status == "ok" and out.spec.x == "region"
+    assert out.status == "ok" and out.charts[0].x == "region"
     retry = chat.seen[1][-1].content
     assert "must be numeric" in retry and "Return a corrected spec" in retry
 

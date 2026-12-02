@@ -19,7 +19,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 @pytest.fixture
 def client():
-    chart = ChartAgentOut(status="ok", spec=ChartSpec(chart_type="line", title="Revenue", x="month", y=["revenue"]))
+    chart = ChartAgentOut(status="ok", charts=[ChartSpec(chart_type="line", title="Revenue", x="month", y=["revenue"])])
     fakes = {**agents(), "chart": FakeAgent(spec("chart", TableIn, ChartAgentOut, TABLE_INPUT), chart)}
     graph, _, _ = build(fakes, [plan(["query"], ["analyse", "chart"]), plan(direct_answer="Again?")])
     settings = Settings(_env_file=None, api_tokens={TOKEN: Principal(user_id=7, role="rep")})
@@ -58,10 +58,10 @@ def test_chat_returns_answer_runs_and_json_numbers(client):
     assert query["status"] == "ok" and query["output"]["rows"][0]["revenue"] == 10.5  # Decimal -> number
     chart = body["runs"][2]
     # The state keeps only the spec; the API draws the figure from it and the dataset the chart was given.
-    assert chart["inputs"] == {"dataset": "ds1"} and "figure" not in chart["output"]
-    assert chart["figure"]["data"][0]["type"] == "scatter" and chart["figure"]["layout"]["title"]["text"] == "Revenue"
+    assert chart["inputs"] == {"dataset": "ds1"} and "figures" not in chart["output"]
+    assert chart["figures"][0]["data"][0]["type"] == "scatter" and chart["figures"][0]["layout"]["title"]["text"] == "Revenue"
     stored = client.graph.get_state({"configurable": {"thread_id": f"7:{body['thread_id']}"}}).values["results"]
-    assert "figure" not in stored[2].output
+    assert "figures" not in stored[2].output
 
     follow_up = client.post("/chat", json={"question": "again", "thread_id": body["thread_id"]}, headers=AUTH).json()
     assert follow_up["thread_id"] == body["thread_id"] and follow_up["answer"] == "Again?"

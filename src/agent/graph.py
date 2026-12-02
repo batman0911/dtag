@@ -8,7 +8,7 @@
               context) with only the fields its input model declares; it never sees the messages or the state.
 - `advance`   gathers a stage: adds a published dataset to the conversation context, binds it into the `refs`
               of later steps `awaiting` it (the plan in the state shows which id each step used), and stops
-              early on a failure.
+              early when a fetch failed or nothing in the stage worked.
 - `answer`    the coordinator LLM writes the reply from compact results (no full tables, no figures),
               unless the only result is a subagent's direct `reply` (e.g. small talk), which is returned as-is.
 
@@ -32,9 +32,10 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import ValidationError
 
-from agent.planner import Planner
+from agent.planner import Planner, produced_kinds
 from base.agent_registry import AgentRegistry, RegistryError
-from base.contracts import ConversationContext, TaskContext, dataset_from, missing_fields, reply_from
+from base.contracts import (AnalysisItem, ContextInput, ConversationContext, TaskContext, analysis_from, dataset_from,
+                            missing_fields, reply_from)
 from base.prompt import PromptRegistry
 from base.state import AgentCall, AgentResult, CoordinatorState, Step
 from base.trace import Clipped, agent_scope
@@ -112,9 +113,9 @@ class Coordinator:
             inputs = self.registry.get(step.agent).spec.context_inputs
         except RegistryError:
             inputs = ()  # run_agent reports the unknown agent
-        for i in inputs:
+        for i in (i for i in inputs if i.kind == "dataset"):
             # Still awaiting means its producer published nothing: no item, never a fallback to an older one.
-            if i.kind == "dataset" and i.name not in step.awaiting:
+            if i.name not in step.awaiting:
                 item_id = step.refs.get(i.name) or context.latest_dataset_id
                 dataset = context.resolve(i.kind, item_id)
                 if dataset is not None:
@@ -123,7 +124,24 @@ class Coordinator:
                       "nothing (still awaiting: its producer published no item)" if i.name in step.awaiting
                       else f"{step.refs[i.name]} (ref)" if i.name in step.refs
                       else f"{context.latest_dataset_id} (latest)")
-        return TaskContext(question=step.request, principal=state["principal"], dataset=dataset), ids
+        analysis = self._earlier_analysis(state, inputs, next(iter(ids.values()), None))
+        if analysis is not None:
+            log.debug("route | %s | analysis of an earlier stage <- %d finding(s), %d chart(s)", step.agent,
+                      len(analysis.findings), len(analysis.charts))
+        return TaskContext(question=step.request, principal=state["principal"], dataset=dataset,
+                           analysis=analysis), ids
+
+    @staticmethod
+    def _earlier_analysis(state: CoordinatorState, inputs: tuple[ContextInput, ...],
+                          dataset_id: str | None) -> AnalysisItem | None:
+        """For a declared `analysis` input: the latest successful analysis of an earlier stage of this plan made
+        from the same dataset as this step (so its charts are drawn from the rows they were validated on)."""
+        if dataset_id is None or not any(i.kind == "analysis" for i in inputs):
+            return None
+        analyses = [a for r in state.get("results") or []
+                    if r.stage < state["stage"] and dataset_id in r.inputs.values()
+                    and (a := analysis_from(r.output or {}))]
+        return analyses[-1] if analyses else None
 
     async def run_agent(self, call: AgentCall) -> dict:
         with agent_scope(call["step"].agent):
@@ -168,8 +186,10 @@ class Coordinator:
             stage_results = [r for r in state["results"] if r.stage == i]
             datasets = [d.model_copy(update={"source": r.request})
                         for r in stage_results if (d := dataset_from(r.output or {}))]
-            # Later stages depend on this one, so any refusal/error ends the run; the answer explains it.
-            failed = any(r.status != "ok" for r in stage_results)
+            # Stop when later stages lose what they depend on: a failed fetch, or a stage where nothing worked.
+            # Other failures (e.g. a chart next to a working analysis) leave the rest usable; the answer explains.
+            failed = (any(r.status != "ok" and self._produces_dataset(r.agent) for r in stage_results)
+                      or all(r.status != "ok" for r in stage_results))
             context, published = self._context(state), []
             for dataset in datasets:
                 context = context.with_dataset(dataset, self.settings.coordinator_max_datasets)
@@ -196,6 +216,12 @@ class Coordinator:
         log.debug("advance | bind | %s | inputs %s -> %s", step.agent, bound, dataset_ids[0])
         return step.model_copy(update={"refs": {**step.refs, **dict.fromkeys(bound, dataset_ids[0])},
                                        "awaiting": [n for n in step.awaiting if n not in bound]})
+
+    def _produces_dataset(self, agent: str) -> bool:
+        try:
+            return "dataset" in produced_kinds(self.registry.get(agent).spec)
+        except RegistryError:
+            return False
 
     @staticmethod
     def _context(state: CoordinatorState) -> ConversationContext:
@@ -242,8 +268,13 @@ class Coordinator:
                             "output": compact_output(r.output, self.settings.coordinator_preview_rows,
                                                      self.settings.coordinator_field_max_chars)}
                            for r in state["results"]]
+                # Planned steps that never ran (the run stopped early): the answer must not claim their output.
+                ran = {(r.stage, r.agent) for r in state["results"]}
+                skipped = [{"agent": s.agent, "request": s.request} for i, stage in enumerate(state["stages"])
+                           for s in stage if (i, s.agent) not in ran]
                 system = self.prompt.render(agent="coordinator", name="answer", question=state["question"],
-                                            results_json=json.dumps(results, default=str, ensure_ascii=False))
+                                            results_json=json.dumps(results, default=str, ensure_ascii=False),
+                                            skipped_json=json.dumps(skipped, ensure_ascii=False) if skipped else "")
                 reply = await self.chat.ainvoke([SystemMessage(system), HumanMessage(state["question"])])
                 update = {"answer": reply.text, "messages": [AIMessage(reply.text)]}
             self._log_state("answer", "update", update)
